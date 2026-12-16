@@ -106,5 +106,7 @@ skeleton_tracker {
 
 aux_rpc_server {
     port: 50051
+    # Start the external gRPC API when the app opens (used by scripts / robots).
+    autostart: true
 }
 

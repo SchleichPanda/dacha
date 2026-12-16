@@ -55,6 +55,43 @@ struct State {
 struct FollowerState {
     pi_filter: PIFilterState,
     last_sync: Option<LastSyncMetadata>,
+    rtt_filter: AdaptiveRttFilter,
+}
+
+/// Adaptive acceptance threshold for PTP round trips.
+///
+/// A fixed 'max_network_rtt' (10us by default) rejects every sample of a camera
+/// whose path is slightly slower (extra switch hop, 100 Mbit link, ...) so it
+/// never synchronizes. Instead we track the recent minimum RTT (the
+/// uncongested path latency) and accept samples up to that minimum plus a small
+/// margin. The configured limit stays the lower bound and the threshold is capped
+/// at RTT_CAP_FACTOR x the configured limit, so congested samples (which carry
+/// asymmetric queueing error) are still rejected.
+#[derive(Default)]
+struct AdaptiveRttFilter {
+    window: std::collections::VecDeque<Duration>,
+}
+
+const RTT_WINDOW_SIZE: usize = 64;
+const RTT_MARGIN: Duration = Duration::from_micros(5);
+const RTT_CAP_FACTOR: u32 = 4;
+
+impl AdaptiveRttFilter {
+    fn record(&mut self, rtt: Duration) {
+        if self.window.len() >= RTT_WINDOW_SIZE {
+            self.window.pop_front();
+        }
+        self.window.push_back(rtt);
+    }
+
+    fn threshold(&self, configured: Duration) -> Duration {
+        let min = match self.window.iter().min() {
+            Some(v) => *v,
+            None => return configured,
+        };
+        let adaptive = min + RTT_MARGIN;
+        adaptive.max(configured).min(configured * RTT_CAP_FACTOR)
+    }
 }
 
 struct LastSyncMetadata {
@@ -228,8 +265,11 @@ impl TimeSyncNode {
 
             let rtt = Duration::from_nanos(rtt);
 
-            if rtt > Duration::from_secs_f32(state.config.follower().max_network_rtt()) {
-                return Err(format_err!("Sync RTT is too long: {:?}", rtt));
+            let configured_max_rtt = Duration::from_secs_f32(state.config.follower().max_network_rtt());
+            follower_state.rtt_filter.record(rtt);
+            let max_rtt = follower_state.rtt_filter.threshold(configured_max_rtt);
+            if rtt > max_rtt {
+                return Err(format_err!("Sync RTT is too long: {:?} (limit {:?})", rtt, max_rtt));
             }
 
             let mut local_time = Duration::from_nanos(local_rx.rx_time);
@@ -744,4 +784,49 @@ fn clamp_magnitude(mut v: f64, max: f64) -> f64 {
     }
 
     v
+}
+
+
+#[cfg(test)]
+mod adaptive_rtt_tests {
+    use super::*;
+
+    #[test]
+    fn empty_window_uses_configured_limit() {
+        let f = AdaptiveRttFilter::default();
+        assert_eq!(f.threshold(Duration::from_micros(10)), Duration::from_micros(10));
+    }
+
+    #[test]
+    fn fast_path_keeps_configured_limit() {
+        let mut f = AdaptiveRttFilter::default();
+        f.record(Duration::from_micros(3));
+        f.record(Duration::from_micros(30));
+        assert_eq!(f.threshold(Duration::from_micros(10)), Duration::from_micros(10));
+    }
+
+    #[test]
+    fn slow_path_raises_limit() {
+        let mut f = AdaptiveRttFilter::default();
+        f.record(Duration::from_micros(14));
+        f.record(Duration::from_micros(60));
+        assert_eq!(f.threshold(Duration::from_micros(10)), Duration::from_micros(19));
+    }
+
+    #[test]
+    fn limit_is_capped() {
+        let mut f = AdaptiveRttFilter::default();
+        f.record(Duration::from_micros(500));
+        assert_eq!(f.threshold(Duration::from_micros(10)), Duration::from_micros(40));
+    }
+
+    #[test]
+    fn window_forgets_old_samples() {
+        let mut f = AdaptiveRttFilter::default();
+        f.record(Duration::from_micros(1));
+        for _ in 0..RTT_WINDOW_SIZE {
+            f.record(Duration::from_micros(20));
+        }
+        assert_eq!(f.threshold(Duration::from_micros(10)), Duration::from_micros(25));
+    }
 }

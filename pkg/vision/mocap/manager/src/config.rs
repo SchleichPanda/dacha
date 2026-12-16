@@ -137,11 +137,17 @@ impl ManagerConfigContainer {
         if other.has_wand() {
             // Measured wand points are replaced as a whole.
             //
-            // NOTE: These are intentionally not added to the diff so they are only
-            // used until the app restarts (so that users decide again whether to
-            // refine the wand on each new calibration session).
+            // Local change (2026-12-16): the measured points are also saved in the
+            // diff (config.pb). The camera extrinsics were solved with these points,
+            // so after a restart the origin/scale must keep using the same wand
+            // geometry (otherwise origin setting silently uses the nominal T again).
             self.merged.wand_mut().clear_points();
             self.merged.wand_mut().merge_from(other.wand());
+
+            self.diff.wand_mut().clear_points();
+            for point in other.wand().points() {
+                self.diff.wand_mut().add_points(point.as_ref().clone());
+            }
 
             crate::wand::wand_reference_points(self.merged.wand())
                 .map_err(|e| format_err!("Invalid wand config: {}", e))?;

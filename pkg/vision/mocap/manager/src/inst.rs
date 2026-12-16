@@ -104,6 +104,11 @@ struct State {
     /// Largest frame timestamp value received so far.
     frame_timestamp_waterline: u64,
 
+    /// Local change (2026-12-16): when each enabled camera last delivered a frame.
+    /// Used so that a disconnected/broken camera does not delay every frame by
+    /// the full aggregation timeout.
+    camera_last_frame: HashMap<u64, Instant, FastHasherBuilder>,
+
     mode: Mode,
 
     networking_status: NetworkingStatus,
@@ -195,9 +200,16 @@ impl MocapManager {
             let data = file::read(&config_path).await?;
             let mut diff = MocapManagerConfig::parse(&data)?;
 
-            // Measured wand points are only kept per session (see
-            // ManagerConfigContainer::merge_from) but older versions saved them.
-            diff.clear_wand();
+            // Measured wand points (from a refined wanding calibration) are kept
+            // across restarts (see ManagerConfigContainer::merge_from). Only keep
+            // the points from the saved diff, never other wand settings.
+            if diff.has_wand() {
+                let points = diff.wand().points().to_vec();
+                diff.clear_wand();
+                for point in points {
+                    diff.wand_mut().add_points(point.as_ref().clone());
+                }
+            }
 
             config.merge_from(&diff)?;
         }
@@ -215,7 +227,23 @@ impl MocapManager {
             simulator = Some(MocapSimulator::create(&config).await?);
         }
 
-        let camera_config = config.initial_camera_config().clone();
+        let mut camera_config = config.initial_camera_config().clone();
+
+        // Local change (2026-12-16): the base config starts the cameras stopped
+        // (frame_rate 0) and the frame rate is normally set in the UI after every
+        // start. For unattended starts (scripts/robots) MOCAP_START_FPS sets it
+        // right away so blobs/tracked points flow without touching the UI.
+        if camera_config.frame_rate() == 0 {
+            if let Ok(v) = std::env::var("MOCAP_START_FPS") {
+                match v.trim().parse::<u32>() {
+                    Ok(fps) if fps > 0 && fps <= 240 => {
+                        println!("Starting cameras at {} fps (MOCAP_START_FPS)", fps);
+                        camera_config.set_frame_rate(fps);
+                    }
+                    _ => eprintln!("Ignoring invalid MOCAP_START_FPS={}", v),
+                }
+            }
+        }
 
         let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos() as u64;
 
@@ -300,12 +328,30 @@ impl MocapManager {
 
         drop(config);
 
-        Ok(Self {
+        let inst = Self {
             resources,
             inner: MocapManagerInner {
                 shared
             }
-        })
+        };
+
+        // Start the external gRPC API right away if configured (aux_rpc_server.autostart),
+        // so that scripts/robots can connect without clicking 'Start' in the UI.
+        {
+            let config = inst.inner.shared.config.read().await?;
+            let rpc_config = config.aux_rpc_server().clone();
+            drop(config);
+            if rpc_config.autostart() || std::env::var("MOCAP_RPC_AUTOSTART").map(|v| v == "1").unwrap_or(false) {
+                println!("Auto-starting the aux RPC server on port {}", rpc_config.port());
+                inst.inner.shared.aux_rpc_server.start(inst.inner.to_service(), &rpc_config).await?;
+                let status = inst.inner.shared.aux_rpc_server.status().await?;
+                if !status.error().is_empty() {
+                    eprintln!("Aux RPC server failed to auto-start: {}", status.error());
+                }
+            }
+        }
+
+        Ok(inst)
     }
 
     pub async fn set_side_channel(&self, side_channel: Arc<DataSideChannel>) -> Result<()> {
@@ -1111,6 +1157,18 @@ impl MocapManagerInner {
         }
     }
 
+    /// Number of cameras a frame should wait for: the enabled cameras that
+    /// delivered a frame within the last second (falls back to all enabled
+    /// cameras while none is known yet).
+    fn expected_camera_count(
+        last_frame: &HashMap<u64, Instant, FastHasherBuilder>, num_enabled: usize, now: Instant
+    ) -> usize {
+        let healthy = last_frame.values()
+            .filter(|t| now.saturating_duration_since(**t) < Duration::from_secs(1))
+            .count();
+        if healthy == 0 { num_enabled } else { healthy.min(num_enabled).max(1) }
+    }
+
     /// Global (per-manager) thread that is responsible for publishing finalized groups of blobs for a
     /// frame from all cameras once all data is received or a timeout has occurred.
     async fn frame_merger_thread(shared: Arc<Shared>) -> Result<()> {
@@ -1136,12 +1194,19 @@ impl MocapManagerInner {
 
             let time_elapsed = now - state.frames[0].first_received;
 
+            // Only wait for enabled cameras that are actually delivering frames.
+            let num_expected = Self::expected_camera_count(&state.camera_last_frame, num_enabled, now);
+
             // NOTE: If a camera was just disabled, this '>= num_enabled' check might be stale for one
             // frame but thats usually not a big deal.
             let complete = (
-                state.frames[0].results.len() >= num_enabled ||
+                state.frames[0].results.len() >= num_expected ||
                 time_elapsed >= timeout
             );
+
+            if std::env::var("MOCAP_DEBUG_FRAMES").is_ok() {
+                log_every_sec!("DEBUG merger frames={} first_results={} enabled={} elapsed={:?}", state.frames.len(), state.frames[0].results.len(), num_enabled, time_elapsed);
+            }
 
             if !complete {
                 let _ = executor::timeout(timeout - time_elapsed, state.wait()).await;
@@ -1186,7 +1251,15 @@ impl MocapManagerInner {
         loop {
             let mut bundle = TaskResultBundle::new();
             bundle.add("Status", Self::camera_status_monitor(shared.clone(), camera_id, ptp_stub.clone(), camera_stub.clone(), supervisor_stub.clone()));
-            bundle.add("ReadBlobs", Self::camera_read_blobs_thread(shared.clone(), camera_id, camera_stub.clone()));
+            {
+                let shared2 = shared.clone();
+                let stub2 = camera_stub.clone();
+                bundle.add("ReadBlobs", async move {
+                    let r = Self::camera_read_blobs_thread(shared2, camera_id, stub2).await;
+                    eprintln!("Camera {} ReadBlobs stream ended: {:?}", entity_id_to_string(camera_id).unwrap_or_default(), r);
+                    r
+                });
+            }
 
             let res = bundle.join().await;
 
@@ -1539,6 +1612,9 @@ impl MocapManagerInner {
         while let Some(mut res) = res_stream.recv().await {
 
             let rx_time = Instant::now();
+            if std::env::var("MOCAP_DEBUG_FRAMES").is_ok() {
+                log_every_sec!("DEBUG camera {} frame ts {} cams {}", camera_id, res.frame_timestamp(), res.cameras().len());
+            }
 
             if res.cameras().len() != 1 {
                 log_every_sec!("Bad blobs format");
@@ -1559,6 +1635,8 @@ impl MocapManagerInner {
             }
 
             lock!(state <= shared.state.lock().await?, {
+                state.camera_last_frame.insert(camera_id, rx_time);
+                let num_expected = Self::expected_camera_count(&state.camera_last_frame, num_enabled, rx_time);
 
                 // TODO: There are risks that a camera that is just starting to act poorly sends up very far in the 
                 // future timestamps and messed up tracking for all other cameras.
@@ -1583,7 +1661,7 @@ impl MocapManagerInner {
                         frame.results.insert(camera_id, res);
 
                         // TODO: Base this on the number of 'healthy' cameras.
-                        if i == 0 && frame.results.len() == num_enabled {
+                        if i == 0 && frame.results.len() >= num_expected {
                             state.notify_all();
                         }
                         return;

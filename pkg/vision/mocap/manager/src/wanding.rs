@@ -55,6 +55,18 @@ struct State {
 
     refine_requested: bool,
     refinement: Option<Result<WandRefinement, ()>>,
+
+    /// Set when the calibration mode is dropped (cancelled/applied). Waiters
+    /// returned by finish()/refine() must not wait forever after that.
+    cancelled: bool,
+}
+
+impl Drop for WandingCalibrationMode {
+    fn drop(&mut self) {
+        let _ = self.shared.state.apply(|state| {
+            state.cancelled = true;
+        });
+    }
 }
 
 impl WandingCalibrationMode {
@@ -128,7 +140,7 @@ impl WandingCalibrationMode {
 
         async move {
             loop {
-                let done = shared.state.apply(|state| state.result.is_some()).unwrap();
+                let done = shared.state.apply(|state| state.result.is_some() || state.cancelled).unwrap();
                 if done {
                     break;
                 }
@@ -156,7 +168,7 @@ impl WandingCalibrationMode {
 
         Ok(async move {
             loop {
-                let done = shared.state.apply(|state| state.refinement.is_some()).unwrap();
+                let done = shared.state.apply(|state| state.refinement.is_some() || state.cancelled).unwrap();
                 if done {
                     break;
                 }
