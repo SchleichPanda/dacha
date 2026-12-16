@@ -164,7 +164,22 @@ async fn main() -> Result<()> {
             &hardware_config.ptp_interface()
         ).await?;
 
-        let basic_node = ptp_core::BasicTimeNode::create("0.0.0.0:400".parse()?, &hardware_config.ptp_interface()).await?;
+        // Build fix (2026-12-16): BasicTimeNode::create now takes a NetworkInterfaceRoute
+        // (changed in c3c545d4 without updating this caller). Only the interface name and
+        // index are used for binding, so resolve the index from sysfs.
+        let ptp_iface_route = {
+            let name = hardware_config.ptp_interface().to_string();
+            let index = std::fs::read_to_string(format!("/sys/class/net/{}/ifindex", name))
+                .map_err(|e| format_err!("While reading ifindex of {}: {}", name, e))?
+                .trim()
+                .parse::<u32>()?;
+            net::route::NetworkInterfaceRoute {
+                name,
+                addr: net::ip::IPAddress::V4([0, 0, 0, 0]),
+                index,
+            }
+        };
+        let basic_node = ptp_core::BasicTimeNode::create("0.0.0.0:400".parse()?, ptp_iface_route).await?;
 
         // TODO: Implement an offset if we are using CM5 / Pi 5
         let time_sync = Arc::new(ptp::TimeSyncNode::create(/* client.clone(), */ ptp_device.clone(), ptp_socket, Arc::new(basic_node)).await);
