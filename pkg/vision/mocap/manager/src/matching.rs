@@ -419,6 +419,11 @@ impl BlobMatcher {
         }
         
         point.predictor.update(&predicted_pt);
+
+        // Keep the ghost (and its id) alive for as long as something like a rigid
+        // body can still predict it. Otherwise it would expire after
+        // 'ghosting_limit_secs' and be re-created with a new id.
+        point.last_observed_time = self.last_predicted_time;
     }
 
     fn merge_overlapping_points(&mut self) {

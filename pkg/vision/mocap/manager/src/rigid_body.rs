@@ -383,10 +383,13 @@ impl RigidBodyTracker {
 
         candidate.matched = Some(find_rigid_transform(&candidate.input_points, &candidate.output_points, &[]));
 
-        // TODO: This needs to support replacing ghost ids.
-        let found_more = self.predicted_remaining_points(
+        let replaced_ghosts = self.replace_ghosts(
             &self.bodies[body_i], &points_index, candidate
         );
+
+        let found_more = self.predicted_remaining_points(
+            &self.bodies[body_i], &points_index, candidate
+        ) || replaced_ghosts;
 
         // Re-calculate transform.
         if found_more {
@@ -461,6 +464,58 @@ impl RigidBodyTracker {
         for id in candidate.used_ids.iter().cloned() {
             points_index.used_ids.insert(id);
         }
+    }
+
+    /// Ghosts of a tracked rigid body never expire, so if the real marker was
+    /// re-detected as a separate point, switch over to that point.
+    ///
+    /// This assumes that the rigid body candidate already has an initial transform estimated.
+    fn replace_ghosts(
+        &self,
+        body: &RigidBodyData,
+        points_index: &PointIndex<'_>,
+        candidate: &mut RigidBodyCandidate
+    ) -> bool {
+        let (r, t) = candidate.matched.as_ref().unwrap();
+
+        let mut replaced = false;
+        for i in 0..candidate.point_ids.len() {
+            let ghost_id = match candidate.point_ids[i] {
+                Some(id) => id,
+                None => continue
+            };
+
+            if !points_index.points[points_index.id_to_index[&ghost_id]].camera_ids.is_empty() {
+                continue;
+            }
+
+            let predicted_pt = r * &body.points[i] + t;
+
+            let mut nearest: Option<(f64, &TrackedPoint)> = None;
+            for pt in points_index.points {
+                if pt.camera_ids.is_empty() || points_index.used_ids.contains(&pt.id)
+                    || candidate.used_ids.contains(&pt.id) {
+                    continue;
+                }
+
+                let dist = (&pt.position - &predicted_pt).norm();
+                if dist < self.config.body_config().max_error()
+                    && nearest.map(|(d, _)| dist < d).unwrap_or(true) {
+                    nearest = Some((dist, pt));
+                }
+            }
+
+            if let Some((_, pt)) = nearest {
+                candidate.point_ids[i] = Some(pt.id);
+                candidate.used_ids.remove(&ghost_id);
+                candidate.used_ids.insert(pt.id);
+                candidate.input_points.push(body.points[i].clone());
+                candidate.output_points.push(pt.position.clone());
+                replaced = true;
+            }
+        }
+
+        replaced
     }
 
     /// Attempt to populate remaining unlabeled points in the rigid body candidate
@@ -739,5 +794,161 @@ mod tests {
         println!("{:#?}", tracker.bodies[0].matched);
     }
 
-}
+    const MARKERS: [[f64; 3]; 5] = [
+        [0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.3, 0.0], [0.25, 0.22, 0.02], [0.1, 0.12, 0.05]
+    ];
 
+    fn five_marker_tracker() -> RigidBodyTracker {
+        let mut config = RigidBodyTrackerConfig::default();
+        protobuf::text::parse_text_proto(
+            r#"
+            body_config {
+                min_initial_match_points: 4
+                min_rematch_points: 3
+                min_matching_edge_length: 0.05
+                max_matching_edge_length: 1
+                max_error: 0.005
+            }
+            bodies: [
+                {
+                    id: 2
+                    points: [
+                        { values: [ 0, 0, 0 ] },
+                        { values: [ 0.2, 0, 0 ] },
+                        { values: [ 0, 0.3, 0 ] },
+                        { values: [ 0.25, 0.22, 0.02 ] },
+                        { values: [ 0.1, 0.12, 0.05 ] }
+                    ]
+                }
+            ]
+            "#,
+            &mut config
+        ).unwrap();
+
+        let mut tracker = RigidBodyTracker::default();
+        tracker.set_config(config).unwrap();
+        tracker
+    }
+
+    /// Runs the full matcher + tracker on simulated cameras while one marker is
+    /// hidden for much longer than 'ghosting_limit_secs' and then shows up again.
+    #[test]
+    fn hidden_marker_keeps_id() {
+        let mut matching = BlobMatchingConfig::default();
+        protobuf::text::parse_text_proto(
+            r#"
+            min_num_matches: 3
+            min_num_rematches: 2
+            max_reprojection_error: 2.0
+            min_marker_distance: 0.015
+            ghosting_limit_secs: 0.4
+            predictor_alpha: 0.95
+            predictor_beta: 0.6
+            max_marker_speed: 5
+            max_point_jump: 0.1
+            min_old_point_matching_ratio: 1.5
+            fast_rematch_old_points: true
+            "#,
+            &mut matching
+        ).unwrap();
+
+        let cameras = [
+            (vec3d(0.0, 0.0, 0.0), vec3d(0.0, 0.0, 2.0)),
+            (vec3d(0.5, 0.0, 0.0), vec3d(-0.3, 0.1, 2.1)),
+            (vec3d(0.0, 0.5, 0.0), vec3d(0.2, -0.2, 2.3)),
+            (vec3d(-0.4, 0.3, 0.1), vec3d(0.1, 0.2, 2.2)),
+        ].iter().enumerate().map(|(i, (rotation, translation))| CameraParameters {
+            id: (i + 1) as u64,
+            intrinsics: vision::CameraIntrinsicsModel {
+                focal_length: math::matrix::vec2d(1000.0, 1000.0),
+                center: math::matrix::vec2d(640.0, 400.0),
+                k1: 0.0,
+                k2: 0.0,
+            },
+            extrinsics: vision::CameraExtrinsics {
+                rotation: rotation.clone(),
+                translation: translation.clone(),
+            }
+        }).collect::<Vec<_>>();
+
+        let mut matcher = BlobMatcher::new(&matching);
+        matcher.set_camera_parameters(&cameras);
+        let mut tracker = five_marker_tracker();
+
+        let mut first_ids = None;
+        for frame in 0..360u64 {
+            // Slowly moving body at 60 FPS. Marker 3 is hidden for 4 seconds.
+            let hidden = frame >= 60 && frame < 300;
+            let offset = vec3d(0.0005 * (frame as f64), 0.0, 0.0);
+
+            let mut res = ReadBlobsResponse::default();
+            res.set_frame_timestamp(1_000_000_000 + frame * 16_666_667);
+            for cam in &cameras {
+                let mut out = CameraBlobResults::default();
+                out.set_camera_id(cam.id);
+                for (i, m) in MARKERS.iter().enumerate() {
+                    if hidden && i == 3 {
+                        continue;
+                    }
+
+                    let p = vec3d(m[0], m[1], m[2]) + &offset;
+                    let p = math::matrix::axis_angle::rotate_by_axis_angle(&p, &cam.extrinsics.rotation)
+                        + &cam.extrinsics.translation;
+                    let px = cam.intrinsics.project_point(&p);
+                    let blob = out.results_mut().new_blobs();
+                    blob.set_x(px[0] as f32);
+                    blob.set_y(px[1] as f32);
+                }
+                res.add_cameras(out);
+            }
+
+            let points = matcher.run(&res);
+            tracker.run(&points);
+            tracker.backpropagate_predicted_points(&mut matcher);
+
+            let body = &tracker.bodies()[0];
+            assert!(body.transform.is_some(), "body lost in frame {}", frame);
+
+            let ids = first_ids.get_or_insert_with(|| body.point_ids.clone());
+            assert_eq!(ids, &body.point_ids, "ids changed in frame {}", frame);
+
+            let points = matcher.points();
+            assert_eq!(points.len(), 5);
+            assert_eq!(points.iter().filter(|p| p.camera_ids.is_empty()).count(), hidden as usize);
+        }
+
+        // Once the body is gone, its ghosts must still expire.
+        for frame in 360..420u64 {
+            let mut res = ReadBlobsResponse::default();
+            res.set_frame_timestamp(1_000_000_000 + frame * 16_666_667);
+            let points = matcher.run(&res);
+            tracker.run(&points);
+            tracker.backpropagate_predicted_points(&mut matcher);
+        }
+        assert!(matcher.points().is_empty());
+    }
+
+    #[test]
+    fn ghost_is_replaced_by_real_marker() {
+        let mut tracker = five_marker_tracker();
+
+        let mut points = MARKERS.iter().enumerate().map(|(i, m)| TrackedPoint {
+            id: (i + 1) as u64,
+            position: vec3d(m[0], m[1], m[2]),
+            camera_ids: vec![1, 2, 3]
+        }).collect::<Vec<_>>();
+        tracker.run(&points);
+        assert!(tracker.bodies[0].matched.is_some());
+
+        // Marker 4 is a ghost and the real one is detected 2mm away with a new id.
+        points[3].camera_ids.clear();
+        let mut real = points[3].clone();
+        real.id = 9;
+        real.camera_ids = vec![1, 2, 3];
+        real.position[0] += 0.002;
+        points.push(real);
+        tracker.run(&points);
+
+        assert_eq!(tracker.bodies[0].point_ids, vec![Some(1), Some(2), Some(3), Some(9), Some(5)]);
+    }
+}
