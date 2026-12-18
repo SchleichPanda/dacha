@@ -751,6 +751,12 @@ impl MocapManagerInner {
                     None => patch.rigid_body_tracker_mut().new_bodies()
                 };
 
+                // Merging appends to repeated fields, so re-defining an existing body would
+                // keep the old points next to the new ones.
+                if !cmd.points().is_empty() {
+                    body.points_mut().clear();
+                }
+
                 body.merge_from(cmd);
 
                 self.apply_config_patch(&patch).await?;
