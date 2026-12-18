@@ -225,12 +225,10 @@ impl CameraResolver {
 
         // Trying to setup the interface.
         //
-        // NOTE: The previous version listed connections with
-        // 'nmcli -t -f NAME,device connection show', which only reports a device for
-        // ACTIVE connections. Whenever the link was down (cable unplugged, switch
-        // power cycled, ...) the existing 'mocap' profile looked unused and a new
-        // identical profile was added on every retry (hundreds of duplicates).
-        // Now an existing profile is re-used (and activated) and duplicates are removed.
+        // NOTE: "nmcli -t -f NAME,device connection show" will not show the device if
+        // a connection is not connected (e.g. cable is disconnected), so existing
+        // profiles are looked up by the interface they are bound to and are re-used
+        // instead of adding a new one on every retry.
         #[cfg(target_os = "linux")]
         {
             // Prefer an interface with a link so that unused ports don't get picked
@@ -414,10 +412,8 @@ mod linux_nm {
     }
 
     /// Interface a profile is bound to ('' = any interface).
-    fn profile_iface(uuid: &str) -> String {
-        nmcli(&["-g", "connection.interface-name", "connection", "show", uuid])
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
+    fn profile_iface(uuid: &str) -> Result<String> {
+        Ok(nmcli(&["-g", "connection.interface-name", "connection", "show", uuid])?.trim().to_string())
     }
 
     pub fn has_carrier(iface: &str) -> bool {
@@ -454,12 +450,18 @@ mod linux_nm {
             ));
         }
 
-        // Existing mocap profiles for this interface (or unbound ones).
+        // Existing mocap profiles for this interface (or unbound ones) and any other
+        // profile that was set up for exactly this interface.
         let mut ours = vec![];
-        for p in profiles.iter().filter(|p| p.name == PROFILE_NAME) {
-            let bound = profile_iface(&p.uuid);
-            if bound.is_empty() || bound == iface_name {
-                ours.push(p);
+        let mut other = None;
+        for p in &profiles {
+            let bound = profile_iface(&p.uuid)?;
+            if p.name == PROFILE_NAME {
+                if bound.is_empty() || bound == iface_name {
+                    ours.push(p);
+                }
+            } else if bound == iface_name {
+                other = Some(p);
             }
         }
 
@@ -500,6 +502,14 @@ mod linux_nm {
                 return Ok(format!("Activating '{}' on '{}' failed ({}). Retrying...", PROFILE_NAME, iface_name, e));
             }
             return Ok(format!("Activated '{}' on '{}'. Waiting for connection...", PROFILE_NAME, iface_name));
+        }
+
+        // Don't compete with a profile that the user created for this interface.
+        if let Some(other) = other {
+            return Ok(format!(
+                "Interface '{}' is already configured under connection '{}'. Waiting to get an IP...",
+                iface_name, other.name
+            ));
         }
 
         println!("Newly configuring iface {} for link local addressing...", iface_name);
