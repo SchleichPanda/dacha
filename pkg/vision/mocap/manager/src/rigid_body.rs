@@ -396,9 +396,12 @@ impl RigidBodyTracker {
             candidate.matched = Some(find_rigid_transform(&candidate.input_points, &candidate.output_points, &[]));
         }
 
-        // TODO: Check error is still ok (existing points may  have moved)
-
-        true
+        // If the points no longer fit the body, some of the ids belong to the wrong
+        // markers, so drop them and match the body from scratch.
+        let (r, t) = candidate.matched.as_ref().unwrap();
+        candidate.input_points.iter().zip(&candidate.output_points).all(|(input, output)| {
+            (r * input + t - output).norm() < self.config.body_config().max_error()
+        })
     }
 
     /// Given a match between a triangle in the rigid body and the point index,
@@ -795,7 +798,8 @@ mod tests {
     }
 
     const MARKERS: [[f64; 3]; 5] = [
-        [0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.3, 0.0], [0.25, 0.22, 0.02], [0.1, 0.12, 0.05]
+        [0.1494251, 0.0580966, -0.0367429], [0.0124046, 0.0800649, -0.0000371], [-0.140492, 0.0827434, -0.0034989],
+        [0.1012463, -0.1116112, 0.0116479], [-0.122584, -0.1092936, 0.028631]
     ];
 
     fn five_marker_tracker() -> RigidBodyTracker {
@@ -813,11 +817,11 @@ mod tests {
                 {
                     id: 2
                     points: [
-                        { values: [ 0, 0, 0 ] },
-                        { values: [ 0.2, 0, 0 ] },
-                        { values: [ 0, 0.3, 0 ] },
-                        { values: [ 0.25, 0.22, 0.02 ] },
-                        { values: [ 0.1, 0.12, 0.05 ] }
+                        { values: [ 0.1494251, 0.0580966, -0.0367429 ] },
+                        { values: [ 0.0124046, 0.0800649, -0.0000371 ] },
+                        { values: [ -0.140492, 0.0827434, -0.0034989 ] },
+                        { values: [ 0.1012463, -0.1116112, 0.0116479 ] },
+                        { values: [ -0.122584, -0.1092936, 0.028631 ] }
                     ]
                 }
             ]
@@ -830,10 +834,18 @@ mod tests {
         tracker
     }
 
-    /// Runs the full matcher + tracker on simulated cameras while one marker is
-    /// hidden for much longer than 'ghosting_limit_secs' and then shows up again.
+    /// Runs the full matcher + tracker on simulated cameras while markers are hidden
+    /// for much longer than 'ghosting_limit_secs' and then show up again.
     #[test]
-    fn hidden_marker_keeps_id() {
+    fn hidden_markers_keep_ids_and_pose() {
+        for hidden_mask in 0..32u32 {
+            run_hidden_markers(hidden_mask);
+        }
+    }
+
+    fn run_hidden_markers(hidden_mask: u32) {
+        let num_hidden = hidden_mask.count_ones() as usize;
+
         let mut matching = BlobMatchingConfig::default();
         protobuf::text::parse_text_proto(
             r#"
@@ -876,28 +888,34 @@ mod tests {
         let mut tracker = five_marker_tracker();
 
         let mut first_ids = None;
-        for frame in 0..360u64 {
-            // Slowly moving body at 60 FPS. Marker 3 is hidden for 4 seconds.
+        let mut error_sum = 0.0;
+        for frame in 0..420u64 {
+            // Moving and turning body at 60 FPS. The markers are hidden for 4 seconds.
+            let time = (frame as f64) / 60.0;
             let hidden = frame >= 60 && frame < 300;
-            let offset = vec3d(0.0005 * (frame as f64), 0.0, 0.0);
+            let r = math::matrix::axis_angle::from_axis_angle(&vec3d(0.05 * time.sin(), 0.04, 1.5 + 0.2 * time));
+            let offset = vec3d(0.03 * time, 0.1 * (time * 0.8).sin(), 0.0);
 
             let mut res = ReadBlobsResponse::default();
             res.set_frame_timestamp(1_000_000_000 + frame * 16_666_667);
             for cam in &cameras {
                 let mut out = CameraBlobResults::default();
                 out.set_camera_id(cam.id);
+                out.results_mut();
                 for (i, m) in MARKERS.iter().enumerate() {
-                    if hidden && i == 3 {
+                    if hidden && hidden_mask & (1 << i) != 0 {
                         continue;
                     }
 
-                    let p = vec3d(m[0], m[1], m[2]) + &offset;
+                    let p = &r * vec3d(m[0], m[1], m[2]) + &offset;
                     let p = math::matrix::axis_angle::rotate_by_axis_angle(&p, &cam.extrinsics.rotation)
                         + &cam.extrinsics.translation;
                     let px = cam.intrinsics.project_point(&p);
+                    // Up to 0.05 pixels of noise.
+                    let n = (frame * 31 + cam.id * 17 + (i as u64) * 7) as f64;
                     let blob = out.results_mut().new_blobs();
-                    blob.set_x(px[0] as f32);
-                    blob.set_y(px[1] as f32);
+                    blob.set_x((px[0] + 0.05 * n.sin()) as f32);
+                    blob.set_y((px[1] + 0.05 * (n * 1.7).sin()) as f32);
                 }
                 res.add_cameras(out);
             }
@@ -907,18 +925,28 @@ mod tests {
             tracker.backpropagate_predicted_points(&mut matcher);
 
             let body = &tracker.bodies()[0];
-            assert!(body.transform.is_some(), "body lost in frame {}", frame);
+            let context = format!("hidden {:05b}, frame {}", hidden_mask, frame);
 
-            let ids = first_ids.get_or_insert_with(|| body.point_ids.clone());
-            assert_eq!(ids, &body.point_ids, "ids changed in frame {}", frame);
+            if num_hidden > 2 {
+                // Too few markers for a pose, but it must come back with the markers.
+                assert_eq!(body.transform.is_some(), !hidden, "{}", context);
+            } else {
+                assert!(body.transform.is_some(), "body lost: {}", context);
+                let ids = first_ids.get_or_insert_with(|| body.point_ids.clone());
+                assert_eq!(ids, &body.point_ids, "ids changed: {}", context);
+                assert_eq!(matcher.points().len(), 5, "{}", context);
+            }
 
-            let points = matcher.points();
-            assert_eq!(points.len(), 5);
-            assert_eq!(points.iter().filter(|p| p.camera_ids.is_empty()).count(), hidden as usize);
+            if let Some((_, t)) = &body.transform {
+                let error = (t - &offset).norm();
+                assert!(error < 0.005, "pose off by {}: {}", error, context);
+                error_sum += error;
+            }
         }
+        println!("hidden {:05b}: mean pose error {:.3} mm", hidden_mask, error_sum / 420.0 * 1000.0);
 
         // Once the body is gone, its ghosts must still expire.
-        for frame in 360..420u64 {
+        for frame in 420..480u64 {
             let mut res = ReadBlobsResponse::default();
             res.set_frame_timestamp(1_000_000_000 + frame * 16_666_667);
             let points = matcher.run(&res);
