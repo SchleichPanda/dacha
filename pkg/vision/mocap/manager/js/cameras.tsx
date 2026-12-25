@@ -758,7 +758,7 @@ export class CamerasPage extends React.Component<CamerasPageProps, CamerasPageSt
                 let props = [];
                 (Object.keys(mode.result) || []).map((key) => {
                     // Rendered separately below.
-                    if (key == 'refinement' || key == 'refining') {
+                    if (key == 'refinement' || key == 'refining' || key == 'uncalibrated_cameras') {
                         return;
                     }
 
@@ -772,6 +772,12 @@ export class CamerasPage extends React.Component<CamerasPageProps, CamerasPageSt
                     <div style={{ marginTop: 40, marginBottom: -10 }}>
                         <div style={{ fontWeight: 'bold' }}>Results:</div>
                         <PropertiesTable properties={props} />
+                        {(mode.result.uncalibrated_cameras || []).length > 0 ? (
+                            <div style={{ marginTop: 10 }}>
+                                Not calibrated: {mode.result.uncalibrated_cameras.map((id) => entity_id_to_string(id)).join(', ')}.
+                                {' '}Apply removes the old positions of these cameras.
+                            </div>
+                        ) : null}
                         {have_valid_results ? this._render_wand_refinement(mode.result) : null}
                     </div>
                 );
