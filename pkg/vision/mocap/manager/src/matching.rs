@@ -500,10 +500,31 @@ impl BlobMatcher {
             if track.len() >= (self.config.min_num_rematches() as usize) {
                 // TODO: Deduplicate with finalize_track
                 {
-                    let (pt, error_sum) = match self.triangulate_track_with_guess(&track, &predicted_position) {
+                    let (mut pt, _) = match self.triangulate_track_with_guess(&track, &predicted_position) {
                         Some(v) => v,
                         None => continue
                     };
+
+                    // The prediction is off when the marker accelerates quickly, so some cameras
+                    // may only see it close to the triangulated position.
+                    if track.len() < self.camera_params.len() {
+                        let num_predicted = track.len();
+                        for cam_idx in 0..self.camera_params.len() {
+                            if track[..num_predicted].iter().any(|(i, _)| *i == cam_idx) {
+                                continue;
+                            }
+                            if let Some(idx) = self.find_point_match(&pt, cam_idx) {
+                                track.push((cam_idx, idx));
+                            }
+                        }
+
+                        if track.len() > num_predicted {
+                            match self.triangulate_track_with_guess(&track, &pt) {
+                                Some((v, _)) => pt = v,
+                                None => track.truncate(num_predicted)
+                            }
+                        }
+                    }
 
                     if self.config.fast_rematch_old_points() {
                         old_point.predictor.update(&pt);
@@ -850,5 +871,58 @@ fn squared(v: f64) -> f64 {
     v * v
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn fast_acceleration_uses_all_cameras() {
+        let mut config = BlobMatchingConfig::default();
+        protobuf::text::parse_text_proto(r#"
+            min_num_matches: 3
+            min_num_rematches: 2
+            max_reprojection_error: 2.0
+            min_marker_distance: 0.015
+            ghosting_limit_secs: 0.4
+            predictor_alpha: 1
+            predictor_beta: 0.6
+            max_marker_speed: 5
+            max_point_jump: 0.1
+            min_old_point_matching_ratio: 1.5
+            fast_rematch_old_points: true
+        "#, &mut config).unwrap();
 
+        // Two cameras look along the direction of the movement so they still see the marker close
+        // to the predicted position. The other two see it from the side.
+        let cameras = [vec3d(0.0, 0.0, 0.0), vec3d(0.0, 0.1, 0.0), vec3d(0.0, 1.5, 0.0), vec3d(0.0, -1.5, 0.0)]
+            .iter().enumerate().map(|(i, rotation)| CameraParameters {
+                id: (i + 1) as u64,
+                intrinsics: CameraIntrinsicsModel::from_nominal_params(1920, 1200, 6.0, 0.003),
+                extrinsics: CameraExtrinsics { rotation: rotation.clone(), translation: vec3d(0.0, 0.0, 2.5) },
+            }).collect::<Vec<_>>();
+
+        let mut matcher = BlobMatcher::new(&config);
+        matcher.set_camera_parameters(&cameras);
+
+        for (frame, z) in [0.0, 0.0, 0.0, 0.01, 0.03].iter().enumerate() {
+            let position = vec3d(0.0, 0.0, *z);
+            let mut blobs = ReadBlobsResponse::default();
+            blobs.set_frame_timestamp(1_000_000_000 + (frame as u64) * 16_666_666);
+            for camera in &cameras {
+                let point = camera.intrinsics.project_point(
+                    &(rotate_by_axis_angle(&position, &camera.extrinsics.rotation) + &camera.extrinsics.translation));
+                let result = blobs.new_cameras();
+                result.set_camera_id(camera.id);
+                let blob = result.results_mut().new_blobs();
+                blob.set_x(point[0] as f32);
+                blob.set_y(point[1] as f32);
+            }
+
+            let points = matcher.run(&blobs);
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].id, 1);
+            assert_eq!(points[0].camera_ids.len(), 4, "frame {}", frame);
+            assert!((&points[0].position - &position).norm() < 1e-5, "frame {}", frame);
+        }
+    }
+}
