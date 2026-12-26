@@ -416,6 +416,7 @@ impl MocapManagerInner {
 
         match req.command_case() {
             ExecuteRequestCommandCase::ConfigureCameras(config) => {
+                let writer_lock = self.shared.config_writer_lock.lock().await?;
 
                 lock!(camera_config_state <= self.shared.camera_config_state.lock().await?, {
                     if config.camera_id() != 0 {
@@ -428,6 +429,19 @@ impl MocapManagerInner {
                     camera_config_state.camera_config_epoch += 1;
                     camera_config_state.notify_all();
                 });
+
+                // Settings for just one camera are only temporary (used during calibration).
+                if config.camera_id() == 0 {
+                    let changed = lock!(c <= self.shared.config.write().await?, {
+                        c.set_camera_settings(config.config())
+                    });
+
+                    if changed {
+                        Self::save_config(&self.shared).await?;
+                    }
+                }
+
+                drop(writer_lock);
             }
             
             ExecuteRequestCommandCase::SelectCamera(camera_id) => {
@@ -914,15 +928,21 @@ impl MocapManagerInner {
     }
 
     async fn apply_config_patch_inner(shared: &Shared, patch: &MocapManagerConfig) -> Result<()> {
-        let diff = lock!(config <= shared.config.write().await?, {
-            config.merge_from(patch)?;
-            Result::<_, Error>::Ok(config.diff().clone())
+        lock!(config <= shared.config.write().await?, {
+            config.merge_from(patch)
         })?;
 
-        let data = diff.serialize()?;
+        Self::save_config(shared).await
+    }
 
-        // TODO: Need atomic file operations here.
-        file::write(&shared.config_path, data).await?;
+    /// NOTE: Must be called while holding the 'config_writer_lock'.
+    async fn save_config(shared: &Shared) -> Result<()> {
+        let data = shared.config.read().await?.diff().serialize()?;
+
+        // Replace the file in one step so that it is never half written if we crash.
+        let temp_path = shared.data_dir.join(format!("{}.tmp", CONFIG_PATCH_FILE));
+        file::write(&temp_path, data).await?;
+        file::rename(&temp_path, &shared.config_path).await?;
 
         Ok(())
     }

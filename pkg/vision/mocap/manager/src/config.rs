@@ -155,11 +155,36 @@ impl ManagerConfigContainer {
             self.diff.skeleton_tracker_mut().merge_from(other.skeleton_tracker());
         }
 
+        if other.has_initial_camera_config() {
+            self.set_camera_settings(other.initial_camera_config());
+        }
+
         // TODO: Regular proto merge for the rest of the stuff.
 
         self.extract_camera_params();
 
         Ok(())
+    }
+
+    /// Changes the settings which all cameras use after the next restart of the app.
+    /// Returns whether or not any of them changed.
+    ///
+    /// The frame rate is not included since the cameras should always start out stopped.
+    ///
+    /// NOTE: This doesn't change the revision as the settings don't affect the tracking config.
+    pub fn set_camera_settings(&mut self, settings: &MocapCameraConfigureRequest) -> bool {
+        let old = self.merged.initial_camera_config().clone();
+
+        // These are not merged as a zero (e.g. strobe turned off) is also a valid setting.
+        for config in [&mut self.merged, &mut self.diff] {
+            let c = config.initial_camera_config_mut();
+            c.set_exposure_micros(settings.exposure_micros());
+            c.set_pixel_threshold(settings.pixel_threshold());
+            c.set_strobe_power(settings.strobe_power());
+            c.set_camera_controls(settings.camera_controls().clone());
+        }
+
+        &old != self.merged.initial_camera_config()
     }
 
     fn existing_or_new_camera_entry(
