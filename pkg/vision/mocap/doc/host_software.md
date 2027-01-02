@@ -30,6 +30,8 @@ How this proto is read by the app follows a layered approach:
     - This contains calibration data and settings that were configured via the app UI.
     - This file is 'merged' on top of the base config to form the final config used by the app.
     - Fields used by this file (exposed in the UI) aim to be stable across software updates.
+- Command line flags
+    - `--rpc_port` and `--frame_rate` (see [here](../index.md#starting-from-the-command-line)) have priority over both files and are never saved.
 
 ## Building
 

@@ -26,6 +26,12 @@ pub struct MocapAppArgs {
 
     #[arg(default = false)]
     enable_devtools: bool, 
+
+    /// If set, the RPC server is started on this port when the app opens.
+    rpc_port: Option<u16>,
+
+    /// If set, the cameras start with this frame rate instead of being stopped.
+    frame_rate: Option<u32>,
 }
 
 pub struct MocapApp {
@@ -53,8 +59,18 @@ impl MocapApp {
 
         let config = read_base_config(&data_dir).await?;
 
+        let mut overrides = MocapManagerConfig::default();
+        if let Some(port) = args.rpc_port {
+            overrides.aux_rpc_server_mut().set_port(port as u32);
+            overrides.aux_rpc_server_mut().set_autostart(true);
+        }
+        if let Some(frame_rate) = args.frame_rate {
+            overrides.initial_camera_config_mut().set_frame_rate(frame_rate);
+        }
+
         let manager = Arc::new(MocapManager::create(
             config,
+            &overrides,
             data_dir.clone(),
         ).await?);
 

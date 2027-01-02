@@ -131,7 +131,7 @@ The general steps are:
 - Align the cameras
 - Tune strobe power / threshold (and maybe exposure / gain)
     - Try waving around the wand around your space while viewing some of the cameras in "Blobs" mode. You want to see reliable dots appears.
-    - These settings are saved, so you only need to do this once. Only the FPS has to be set again after restarting the program. "Reset to Defaults" restores the default settings.
+    - These settings are saved, so you only need to do this once. Only the FPS has to be set again after restarting the program (or passed on the [command line](#starting-from-the-command-line)). "Reset to Defaults" restores the default settings.
 - Ensure that the PTP and PPS columns in the cameras list are ok.
     - First the PTP column
         - There is one **bolded** number which is the PTP leader and this represents the clock sync error to the host.
@@ -169,6 +169,27 @@ The general steps are:
 The data from the host software can be accessed in realtime from a gRPC client.
 
 See https://github.com/dennisss/mocap-client for example code. The UI itself operates as an RPC client so everything that is do-able in the UI is do-able in the API.
+
+The RPC server used by these clients can be started on the "Settings" page. Check "Autostart" there to always start it with the app.
+
+### Starting from the Command Line
+
+After the initial setup, the app can also be started without having to click anything in the UI:
+
+```bash
+./mocap --rpc_port=50051 --frame_rate=60
+```
+
+- `--rpc_port` starts the RPC server on the given port.
+- `--frame_rate` starts all enabled cameras with the given FPS. Without it, they start out stopped.
+
+Both flags are optional, have priority over the settings in the UI and are not saved.
+
+The app still opens its window. To start it via SSH on Linux, log in to the desktop of the computer with the same user and run it as part of the desktop session. It then keeps running after the SSH connection is closed:
+
+```bash
+systemd-run --user "$PWD/mocap" --rpc_port=50051 --frame_rate=60
+```
 
 ### Advanced Tuning
 

@@ -144,6 +144,7 @@ async fn main() -> Result<()> {
 
     let manager = Arc::new(MocapManager::create(
         config,
+        &MocapManagerConfig::default(),
         args.data_dir,
         // meta_client.clone()
     ).await?);

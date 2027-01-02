@@ -138,6 +138,13 @@ impl ManagerConfigContainer {
         Ok(())
     }
 
+    /// Changes settings without adding them to the diff, so they are only used until the app restarts.
+    pub fn apply_overrides(&mut self, overrides: &MocapManagerConfig) {
+        self.revision += 1;
+        self.merged.merge_from(overrides);
+        self.extract_camera_params();
+    }
+
     /// Does not have 'self' so not allowed to mutate anything since it hasn't been validated yet.
     fn merge_from_inner(&self, other: &MocapManagerConfig) -> (MocapManagerConfig, MocapManagerConfig) {
         let mut other = other.clone();
@@ -299,6 +306,28 @@ mod tests {
         assert_eq!(restarted.reset_camera_settings(), base.initial_camera_config());
         assert_eq!(restarted.value().initial_camera_config(), base.initial_camera_config());
         assert!(!restarted.diff().has_initial_camera_config());
+
+        Ok(())
+    }
+
+    #[test]
+    fn overrides_are_not_saved() -> Result<()> {
+        let mut config = ManagerConfigContainer::create(&MocapManagerConfig::default())?;
+
+        let mut saved = MocapManagerConfig::default();
+        saved.aux_rpc_server_mut().set_port(1000u32);
+        saved.aux_rpc_server_mut().set_autostart(false);
+        config.merge_from(&saved)?;
+
+        let mut overrides = MocapManagerConfig::default();
+        overrides.aux_rpc_server_mut().set_port(2000u32);
+        overrides.aux_rpc_server_mut().set_autostart(true);
+        overrides.initial_camera_config_mut().set_frame_rate(60u32);
+        config.apply_overrides(&overrides);
+
+        assert_eq!(config.value().aux_rpc_server(), overrides.aux_rpc_server());
+        assert_eq!(config.value().initial_camera_config().frame_rate(), 60);
+        assert_eq!(config.diff(), &saved);
 
         Ok(())
     }

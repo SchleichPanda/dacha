@@ -169,8 +169,12 @@ impl Default for Mode {
 
 impl MocapManager {
 
+    /// Arguments:
+    /// - config: Base config. The settings saved in data_dir are merged on top of it.
+    /// - overrides: Settings with priority over all other ones. These are never saved.
     pub async fn create(
         config: MocapManagerConfig,
+        overrides: &MocapManagerConfig,
         data_dir: LocalPathBuf,
         // meta_client: Arc<ClusterMetaClient>
     ) -> Result<Self> {
@@ -190,6 +194,8 @@ impl MocapManager {
 
             config.merge_from(&diff)?;
         }
+
+        config.apply_overrides(overrides);
 
         let resources = ServiceResourceGroup::new("MocapManager");
 
